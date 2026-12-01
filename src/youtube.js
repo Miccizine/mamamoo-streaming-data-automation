@@ -4,7 +4,7 @@ const {
   getSheetsClient,
   getSheetData,
   getRegistryData,
-  findRegistryRowByName,
+  getComebackTracks,
   batchAppendRows,
   appendSheetRow,
   getMemberConfig,
@@ -271,27 +271,26 @@ async function main() {
 
   // ── Comeback mode ─────────────────────────────────────────────────────────
   if (isComeback) {
-    const cfg           = await getComebackConfig(sheets);
-    const cbRow         = findRegistryRowByName(registryData, cfg['COMEBACK_TRACK']);
-    const comebackTrack = cbRow ? cbRow[0] : (cfg['COMEBACK_TRACK'] || '');
+    const cfg                = await getComebackConfig(sheets);
+    const comebackTracks     = getComebackTracks(registryData, cfg);
+    const comebackTrackNames = new Set(comebackTracks.map(t => t.name));
 
     for (const track of trackQueue) {
       const primaryStats = statsMap[track.primaryId] || { views: 0, likes: 0 };
 
-      if (track.trackName !== comebackTrack) {
+      if (!comebackTrackNames.has(track.trackName)) {
         // Non-comeback tracks use normal 10M/5M intervals
         await processMilestones(sheets, existingMilestones, track.trackName, track.album, track.memberConfig, track.primaryUrl, primaryStats.views, primaryStats.likes, rawLogBuffer, track.songHashtags, track.albumHashtags, track.videoType, isComeback);
         continue;
       }
 
-      // ── Comeback track: 1M intervals, URL 1 only ──────────────────────
+      // ── Comeback focus tracks: 1M intervals, URL 1 only ───────────────
       rawLogBuffer.push([
         getPHTTimestamp(), track.trackName, track.album, 'YouTube', 'Views',
         primaryStats.views, '', track.primaryUrl
       ]);
 
       const milestone1M = getLastMilestone(primaryStats.views, 1000000);
-      let viewMilestoneFired = false;
 
       if (milestone1M > 0) {
         if (!isMilestoneLogged(existingMilestones, track.trackName, 'YouTube', milestone1M, 'Views')) {
@@ -299,7 +298,6 @@ async function main() {
           await persistMilestone(sheets, track.trackName, track.album, 'YouTube', milestone1M, 'Views', track.primaryUrl);
           const embed = buildYouTubeMilestoneEmbed(track.memberConfig, track.trackName, milestone1M, primaryStats.likes, 'Views', track.primaryUrl, track.songHashtags, track.albumHashtags, track.videoType);
           await sendToMilestoneWebhook(embed);
-          viewMilestoneFired = true;
           console.log(`Comeback 1M milestone: ${track.trackName} | ${milestone1M}`);
         }
       }
