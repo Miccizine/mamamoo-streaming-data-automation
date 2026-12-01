@@ -289,6 +289,7 @@ function normalizeTitle(title) {
 // 0 name (EN, else KR) | 1 Artist | 2 Album | 3 Release | 4 Type | 5-9 OT4..Hwasa
 // 10 Active | 11 Effective | 12 Spotify URI | 13 Apple URL | 14 Video Type
 // 15-17 YouTube 1-3 | 18 Song Hashtags | 19 Album Hashtags | 20 Name (KR) | 21 Name (EN)
+// 22 Comeback Priority | 23 Spotify Goal | 24 iTunes Country Goal   (optional headers)
 // Row order is unchanged, so sheet row numbers still line up.
 const REGISTRY_FIELDS = [
   'Artist', 'Album', 'Release Date', 'Type', 'OT4', 'Solar', 'Moonbyul', 'Wheein', 'Hwasa',
@@ -297,6 +298,7 @@ const REGISTRY_FIELDS = [
 ];
 
 const REQUIRED_FIELDS = ['Artist', 'Effective Tracking', 'Spotify URI'];
+const OPTIONAL_FIELDS = ['Comeback Priority', 'Spotify Goal', 'iTunes Country Goal'];
 
 async function getRegistryData(sheets) {
   const raw = await getSheetData(sheets, 'Master Registry');
@@ -307,6 +309,7 @@ async function getRegistryData(sheets) {
   if (en < 0 && kr < 0) throw new Error('Master Registry: no "Track Name (EN)" / "Track Name (KR)" header found');
 
   const cols    = REGISTRY_FIELDS.map(col);
+  const extra   = OPTIONAL_FIELDS.map(col);
   const missing = REGISTRY_FIELDS.filter((_, i) => cols[i] < 0);
   const fatal   = missing.filter(f => REQUIRED_FIELDS.includes(f));
   if (fatal.length) {
@@ -315,11 +318,11 @@ async function getRegistryData(sheets) {
   if (missing.length) console.warn(`Master Registry missing headers: ${missing.join(', ')}`);
 
   return raw.map((r, i) => {
-    if (i === 0) return ['Track Name', ...REGISTRY_FIELDS, 'Track Name (KR)', 'Track Name (EN)'];
+    if (i === 0) return ['Track Name', ...REGISTRY_FIELDS, 'Track Name (KR)', 'Track Name (EN)', ...OPTIONAL_FIELDS];
     const get    = c => (c < 0 || r[c] === undefined ? '' : r[c]);
     const enName = get(en).toString().trim();
     const krName = get(kr).toString().trim();
-    return [enName || krName, ...cols.map(get), krName, enName];
+    return [enName || krName, ...cols.map(get), krName, enName, ...extra.map(get)];
   });
 }
 
@@ -339,6 +342,56 @@ function findRegistryRowByName(registryData, name) {
     if (getNameVariants(registryData[i]).includes(n)) return registryData[i];
   }
   return null;
+}
+
+// ── Comeback Priority Functions ──
+
+// Active comeback songs in priority order.
+// Priority = Registry "Comeback Priority" (internal 22); goals = internal 23 / 24,
+// falling back to the Config goals. With no priorities set, falls back to Config
+// COMEBACK_TRACK as a single song. Pure function: pass the Config object the script
+// already loaded (key -> value), so no extra Sheets call is made.
+function getComebackTracks(registryData, cfg = {}) {
+  const conf  = k => (cfg[k] == null ? '' : cfg[k]).toString().trim();
+  const album = conf('COMEBACK_ALBUM').toLowerCase();
+
+  const build = (row, priority) => ({
+    row,
+    name:        row[0],
+    names:       getNameVariants(row),
+    priority,
+    spotifyGoal: (row[23] || '').toString().trim() || conf('COMEBACK_SPOTIFY_GOAL'),
+    itunesGoal:  (row[24] || '').toString().trim() || conf('COMEBACK_ITUNES_COUNTRY_GOAL'),
+    onAlbum:     !!album && (row[2] || '').toString().trim().toLowerCase() === album,
+    isAlbumLead: false
+  });
+
+  const tracks = [];
+  for (let i = 1; i < registryData.length; i++) {
+    const row = registryData[i];
+    const raw = (row[22] || '').toString().trim();
+    if (!raw || !row[0]) continue;
+    if ((row[11] || '').toString().trim().toLowerCase() !== 'yes') continue;
+    const p = parseInt(raw, 10);
+    tracks.push(build(row, isNaN(p) ? 999 : p));
+  }
+
+  if (tracks.length === 0) {
+    const row = findRegistryRowByName(registryData, conf('COMEBACK_TRACK'));
+    if (row) tracks.push(build(row, 1));
+  }
+
+  tracks.sort((a, b) => a.priority - b.priority);   // ties keep sheet order
+  const lead = tracks.find(t => t.onAlbum);          // lowest-priority album song
+  if (lead) lead.isAlbumLead = true;
+  return tracks;
+}
+
+// Which focus song (if any) a chart title belongs to, by EN or KR name
+function findComebackTrack(tracks, title) {
+  const n = normalizeTitle((title || '').toString());
+  if (!n) return null;
+  return tracks.find(t => t.names.includes(n)) || null;
 }
 
 // ── Registry Match ────────────────────────────────────────────────────────────
@@ -465,6 +518,8 @@ module.exports = {
   getRegistryData,
   getNameVariants,
   findRegistryRowByName,
+  getComebackTracks,
+  findComebackTrack,
   findMatchInRegistry,
   flagNewRelease
 };
