@@ -4,8 +4,7 @@ const {
   getSheetsClient,
   getSheetData,
   getRegistryData,
-  getNameVariants,
-  findRegistryRowByName,
+  getComebackTracks,
   batchAppendRows,
   appendSheetRow,
   getMemberConfig,
@@ -84,7 +83,7 @@ async function scrapeMyStreamCount(trackId) {
   return parseInt(match[1].replace(/,/g, ''), 10);
 }
 
-// ── Album totals via MSC with kworb fallback ────────────────────────────────────────────────────
+// ── Album totals via MSC with kworb fallback ──────────────────────────────────
 
 async function getAlbumStreamsMSC(registryData, albumName, known = {}) {
   const rows = registryData.slice(1).filter(r =>
@@ -379,6 +378,12 @@ async function persistMilestone(sheets, trackName, album, platform, milestoneVal
   ]);
 }
 
+function findMatchingComebackTrack(comebackTracks, title) {
+  const norm = normalizeTitle(title);
+  if (!norm) return null;
+  return comebackTracks.find(t => t.names.includes(norm)) || null;
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -406,37 +411,31 @@ async function main() {
   const processedTracks    = new Set();
 
   let cfg              = {};
-  let comebackTrack    = '';
-  let comebackNames    = [];
+  let comebackTracks   = [];
   let comebackAlbum    = '';
   let releaseDate      = '';
   let isAlbum          = false;
   let albumKworbUrl    = '';
   let albumSpotifyUrl  = '';
-  let trackSpotifyUrl  = '';
   let albumSpotifyGoal = '';
-  let trackSpotifyGoal = '';
   let dayNumber        = null;
   let weekNumber       = null;
   let albumType        = '';
 
   if (isComeback) {
     cfg              = await getComebackConfig(sheets);
-    const cbRow      = findRegistryRowByName(registryData, cfg['COMEBACK_TRACK']);
-    comebackTrack    = cbRow ? cbRow[0] : (cfg['COMEBACK_TRACK'] || '');
-    comebackNames    = cbRow ? getNameVariants(cbRow) : [normalizeTitle(comebackTrack)];
+    comebackTracks   = getComebackTracks(registryData, cfg);
     comebackAlbum    = cfg['COMEBACK_ALBUM']              || '';
     releaseDate      = cfg['COMEBACK_RELEASE_DATE']       || '';
     isAlbum          = cfg['COMEBACK_IS_ALBUM']?.toUpperCase() === 'YES';
     albumKworbUrl    = cfg['COMEBACK_ALBUM_KWORB_URL']    || '';
     albumSpotifyUrl  = cfg['COMEBACK_ALBUM_SPOTIFY_URL']  || '';
-    trackSpotifyUrl  = cfg['COMEBACK_SPOTIFY_URL']        || '';
     albumSpotifyGoal = cfg['COMEBACK_ALBUM_SPOTIFY_GOAL'] || '';
-    trackSpotifyGoal = cfg['COMEBACK_SPOTIFY_GOAL']       || '';
     dayNumber        = getDayNumber(releaseDate);
     weekNumber       = getWeekNumber(releaseDate);
     albumType        = cfg['COMEBACK_ALBUM_TYPE']         || 'Album';
-    console.log(`Comeback: "${comebackTrack}" | Day ${dayNumber} | Week ${weekNumber}`);
+    const labels     = comebackTracks.map(t => `#${t.priority} ${t.name}`).join(', ') || '(none)';
+    console.log(`Comeback tracks: [${labels}] | Day ${dayNumber} | Week ${weekNumber}`);
   }
 
   // ── Scrape kworb artist pages ─────────────────────────────────────────────
@@ -457,12 +456,13 @@ async function main() {
 
     for (const track of tracks) {
       if (track.streams < 10000000) {
-        if (isComeback && comebackTrack &&
-            comebackNames.includes(normalizeTitle(track.title)) &&
-            !processedTracks.has(`${comebackTrack}|Spotify`)) {
-          processedTracks.add(`${comebackTrack}|Spotify`);
-          scrapedStreams[comebackTrack] = track.streams;
-          rawLogBuffer.push([getPHTTimestamp(), comebackTrack, comebackAlbum, 'Spotify', 'Streams', track.streams, '', artist.url]);
+        if (isComeback && comebackTracks.length > 0) {
+          const cbMatch = findMatchingComebackTrack(comebackTracks, track.title);
+          if (cbMatch && !processedTracks.has(`${cbMatch.name}|Spotify`)) {
+            processedTracks.add(`${cbMatch.name}|Spotify`);
+            scrapedStreams[cbMatch.name] = track.streams;
+            rawLogBuffer.push([getPHTTimestamp(), cbMatch.name, cbMatch.row[2] || comebackAlbum, 'Spotify', 'Streams', track.streams, '', artist.url]);
+          }
         }
         continue;
       }
@@ -561,90 +561,82 @@ async function main() {
   await sendDiscordDraft(milestones);
 
   // ── Comeback daily/weekly posts ───────────────────────────────────────────
-  if (isComeback && dayNumber && dayNumber >= 1) {
+  if (isComeback && dayNumber && dayNumber >= 1 && comebackTracks.length > 0) {
     const isDaily  = dayNumber <= 14;
     const isWeekly = !isDaily && weekNumber >= 2 && weekNumber <= 4 && isWeekBoundary(releaseDate);
 
-    let comebackTrackRow = null;
-    for (let i = 1; i < registryData.length; i++) {
-      if ((registryData[i][0] || '').trim() === comebackTrack) {
-        comebackTrackRow = registryData[i];
-        break;
-      }
-    }
+    const phtHour            = parseInt(new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Manila', hour: 'numeric', hour12: false
+    }).format(new Date()), 10);
+    const is10amRun          = phtHour === 10;
+    const is1116Run          = phtHour === 23;
+    const isRetryRun         = new Date().getMinutes() >= 19 && (is1116Run || is10amRun);
+    const shouldRunDailyPost = isDaily && ((dayNumber <= 6 && !is10amRun) || (dayNumber >= 7 && is10amRun));
 
-    if (comebackTrackRow) {
-      const memberConfig  = getMemberConfig(comebackTrackRow);
-      const songHashtags  = (comebackTrackRow[18] || '').trim();   // col S(18)
-      const albumHashtags = (comebackTrackRow[19] || '').trim();   // col T(19)
+    const todayStr      = getPHTDateString();
+    const mscByTrackId  = {};
+    let albumDailyReady = false;
 
-      const trackSpotifyUri  = comebackTrackRow[12];
-      const resolvedTrackUrl = trackSpotifyUri
-        ? 'https://open.spotify.com/track/' + trackSpotifyUri.replace('spotify:track:', '')
-        : trackSpotifyUrl;
+    if (shouldRunDailyPost) {
+      const mscTargets = comebackTracks.filter(t => t.row[12]);
 
-      // ── MyStreamCount block ─────────────────────────────────────────────
-      // Runs on both 11:16 and 11:20 cron ticks (retry)
-      // Only posts if data is newer than last logged value
-      const phtHour        = parseInt(new Intl.DateTimeFormat('en-US', {
-        timeZone: 'Asia/Manila', hour: 'numeric', hour12: false
-      }).format(new Date()), 10);
-      const is10amRun      = phtHour === 10;
-      const is1116Run      = phtHour === 23;
-      const isRetryRun     = new Date().getMinutes() >= 19 && (is1116Run || is10amRun);
-      const shouldRunDailyPost = (dayNumber <= 6 && !is10amRun) || (dayNumber >= 7 && is10amRun);
-      
-      if (trackSpotifyUri && shouldRunDailyPost) {
-        const trackId          = trackSpotifyUri.replace('spotify:track:', '');
-        const lastTrackStreams  = Math.max(
-          getLastLoggedStreams(rawScrapeLog, comebackTrack, 'Spotify'),
-          getLastLoggedStreams(rawScrapeLog, comebackTrack, 'Spotify MSC')
-        );
-
-        let mscTrackStreams  = null;
-        let mscAlbumStreams  = null;
-        let mscFailed        = false;
-
-        console.log('Fetching MyStreamCount...');
-        try {
-          mscTrackStreams = await scrapeMyStreamCount(trackId);
-          console.log(`MSC track streams: ${mscTrackStreams.toLocaleString()}`);
-        } catch (e) {
-          console.error(`MSC fetch error: ${e.message}`);
-          mscFailed = true;
+      if (mscTargets.length > 0) {
+        console.log(`Fetching MyStreamCount for ${mscTargets.length} comeback track(s)...`);
+        for (let idx = 0; idx < mscTargets.length; idx++) {
+          if (idx > 0) await new Promise(res => setTimeout(res, 2000));
+          const t       = mscTargets[idx];
+          const trackId = t.row[12].replace('spotify:track:', '');
+          try {
+            const streams = await scrapeMyStreamCount(trackId);
+            mscByTrackId[trackId] = streams;
+            console.log(`MSC [${t.name}]: ${streams.toLocaleString()}`);
+          } catch (e) {
+            console.error(`MSC fetch error [${t.name}]: ${e.message}`);
+          }
         }
+      }
 
-        // Check if kworb already has fresher data for today
-        const todayStr        = getPHTDateString();
-        const kworbStreams = scrapedStreams[comebackTrack] || 0;   // this run's scrape, not the startup snapshot
+      const missingTracks = [];
+
+      for (const track of comebackTracks) {
+        const trackRow       = track.row;
+        const trackName      = track.name;
+        const memberConfig   = getMemberConfig(trackRow);
+        const songHashtags   = (trackRow[18] || '').trim();   // col S(18)
+        const albumHashtags  = (trackRow[19] || '').trim();   // col T(19)
+        const trackSpotifyUri = trackRow[12];
+        const resolvedTrackUrl = trackSpotifyUri
+          ? 'https://open.spotify.com/track/' + trackSpotifyUri.replace('spotify:track:', '')
+          : (cfg['COMEBACK_SPOTIFY_URL'] || '');
+
+        const trackId         = trackSpotifyUri ? trackSpotifyUri.replace('spotify:track:', '') : '';
+        const mscTrackStreams = trackId && mscByTrackId[trackId] != null ? mscByTrackId[trackId] : null;
+        const mscFailed       = !trackId || mscTrackStreams === null;
+
+        const lastTrackStreams = Math.max(
+          getLastLoggedStreams(rawScrapeLog, trackName, 'Spotify'),
+          getLastLoggedStreams(rawScrapeLog, trackName, 'Spotify MSC')
+        );
+        const kworbStreams = scrapedStreams[trackName] || 0;
         const mscIsNew     = mscTrackStreams !== null && mscTrackStreams > lastTrackStreams;
         const kworbIsNew   = kworbStreams > lastTrackStreams;
         const useKworb     = kworbIsNew && kworbStreams >= (mscTrackStreams || 0);
 
-        if (mscFailed && isRetryRun && !kworbIsNew) {
-          // Both runs failed — send reminder
-          const reminderMsg = `Spotify daily streams data not available yet for **${comebackTrack}**.\nCheck mystreamcount.com manually if needed.`;
-          await sendChartsReminder(reminderMsg);
-          console.log('MSC reminder sent.');
-        } else if (mscIsNew || useKworb) {
-          const trackStreams = useKworb ? scrapedStreams[comebackTrack] : mscTrackStreams;
+        if (mscIsNew || useKworb) {
+          albumDailyReady = true;
+          const trackStreams = useKworb ? kworbStreams : mscTrackStreams;
           const source       = useKworb ? 'kworb' : 'mystreamcount';
-          console.log(`Using ${source} data for daily stream post.`);
+          console.log(`Using ${source} data for [${trackName}] daily stream post.`);
 
-          // Log MSC data
           if (mscIsNew) {
             rawLogBuffer.push([
-              getPHTTimestamp(), comebackTrack, comebackAlbum, 'Spotify MSC', 'Streams',
+              getPHTTimestamp(), trackName, trackRow[2] || comebackAlbum, 'Spotify MSC', 'Streams',
               mscTrackStreams, '', `${MYSTREAMCOUNT_BASE}${trackId}`
             ]);
           }
 
-          // Track daily post
-          const trackHistory = getDailyHistory(rawScrapeLog, comebackTrack, ['Spotify', 'Spotify MSC']);
-          const alreadyToday = trackHistory.some(e =>
-            new Date(e.timestamp).toLocaleDateString('en-CA', { timeZone: 'Asia/Manila' }) === todayStr
-          );
-          const todayTrack = trackHistory.find(e =>
+          const trackHistory = getDailyHistory(rawScrapeLog, trackName, ['Spotify', 'Spotify MSC']);
+          const todayTrack   = trackHistory.find(e =>
             new Date(e.timestamp).toLocaleDateString('en-CA', { timeZone: 'Asia/Manila' }) === todayStr
           );
           if (!todayTrack) {
@@ -655,85 +647,113 @@ async function main() {
 
           if (trackHistory.length > 0) {
             const post = buildDailyTrackPost(
-              memberConfig, comebackTrack, trackHistory,
-              resolvedTrackUrl, songHashtags, albumHashtags, trackSpotifyGoal
+              memberConfig, trackName, trackHistory,
+              resolvedTrackUrl, songHashtags, albumHashtags, track.spotifyGoal
             );
-            await sendComebackPost(post, `📊 SPOTIFY DAILY — ${comebackTrack} D${dayNumber} — Pending Approval`);
-            console.log(`Sent daily track post: D${dayNumber}`);
+            await sendComebackPost(post, `📊 SPOTIFY DAILY — ${trackName} D${dayNumber} — Pending Approval`);
+            console.log(`Sent daily track post: ${trackName} D${dayNumber}`);
           }
-
-          // Album daily post
-          if (isAlbum) {
-            const lastAlbumStreams = Math.max(
-              getLastLoggedStreams(rawScrapeLog, comebackAlbum, 'Spotify'),
-              getLastLoggedStreams(rawScrapeLog, comebackAlbum, 'Spotify MSC Album')
-            );
-            const known = mscTrackStreams !== null ? { [trackId]: mscTrackStreams } : {};
-            const mscAlbumStreams = await getAlbumStreamsMSC(registryData, comebackAlbum, known);
-            const albumStreams = Math.max(mscAlbumStreams || 0, albumTotalStreams) || null;
-            if (albumStreams) {
-              if (mscAlbumStreams && mscAlbumStreams > lastAlbumStreams) {
-                rawLogBuffer.push([
-                  getPHTTimestamp(), comebackAlbum, comebackAlbum, 'Spotify MSC Album', 'Album Streams',
-                  mscAlbumStreams, '', albumKworbUrl
-                ]);
-              }
-
-              const albumHistory = getDailyHistory(rawScrapeLog, comebackAlbum, ['Spotify', 'Spotify MSC Album']);
-              const todayAlbum = albumHistory.find(e =>
-                new Date(e.timestamp).toLocaleDateString('en-CA', { timeZone: 'Asia/Manila' }) === todayStr
-              );
-              if (!todayAlbum) {
-                albumHistory.push({ day: dayNumber, streams: albumStreams, timestamp: new Date().toISOString() });
-              } else if (albumStreams > todayAlbum.streams) {
-                todayAlbum.streams = albumStreams;
-              }
-
-              const post = buildDailyAlbumPost(
-                memberConfig, comebackAlbum, albumType, albumHistory,
-                albumSpotifyUrl, songHashtags, albumHashtags, albumSpotifyGoal
-              );
-              await sendComebackPost(post, `📊 SPOTIFY DAILY — ${comebackAlbum} D${dayNumber} — Pending Approval`);
-              console.log(`Sent daily album post: D${dayNumber}`);
-            }
-          }
+        } else if (mscFailed && isRetryRun && !kworbIsNew) {
+          missingTracks.push(trackName);
         } else if (!mscFailed && !mscIsNew && !useKworb) {
-          console.log('MSC data not updated yet — will retry at 11:20 if this is the first run.');
+          console.log(`[${trackName}] MSC data not updated yet — will retry if this is the first run.`);
         }
       }
 
-      // ── Weekly posts ──────────────────────────────────────────────────
-      if (isWeekly) {
-        const trackHistory = getDailyHistory(rawScrapeLog, comebackTrack, ['Spotify', 'Spotify MSC']);
+      if (missingTracks.length > 0) {
+        const reminderMsg = `Spotify daily streams data not available yet for **${missingTracks.join(', ')}**.\nCheck mystreamcount.com manually if needed.`;
+        await sendChartsReminder(reminderMsg);
+        console.log('MSC reminder sent.');
+      }
+
+      // ── Album daily post ──────────────────────────────────────────────
+      if (isAlbum && albumDailyReady) {
+        const albumLead      = comebackTracks.find(t => t.isAlbumLead) || comebackTracks[0];
+        const memberConfig   = getMemberConfig(albumLead.row);
+        const songHashtags   = (albumLead.row[18] || '').trim();
+        const albumHashtags  = (albumLead.row[19] || '').trim();
+        const lastAlbumStreams = Math.max(
+          getLastLoggedStreams(rawScrapeLog, comebackAlbum, 'Spotify'),
+          getLastLoggedStreams(rawScrapeLog, comebackAlbum, 'Spotify MSC Album')
+        );
+        const mscAlbumStreams = await getAlbumStreamsMSC(registryData, comebackAlbum, mscByTrackId);
+        const albumStreams    = Math.max(mscAlbumStreams || 0, albumTotalStreams) || null;
+
+        if (albumStreams) {
+          if (mscAlbumStreams && mscAlbumStreams > lastAlbumStreams) {
+            rawLogBuffer.push([
+              getPHTTimestamp(), comebackAlbum, comebackAlbum, 'Spotify MSC Album', 'Album Streams',
+              mscAlbumStreams, '', albumKworbUrl
+            ]);
+          }
+
+          const albumHistory = getDailyHistory(rawScrapeLog, comebackAlbum, ['Spotify', 'Spotify MSC Album']);
+          const todayAlbum   = albumHistory.find(e =>
+            new Date(e.timestamp).toLocaleDateString('en-CA', { timeZone: 'Asia/Manila' }) === todayStr
+          );
+          if (!todayAlbum) {
+            albumHistory.push({ day: dayNumber, streams: albumStreams, timestamp: new Date().toISOString() });
+          } else if (albumStreams > todayAlbum.streams) {
+            todayAlbum.streams = albumStreams;
+          }
+
+          const post = buildDailyAlbumPost(
+            memberConfig, comebackAlbum, albumType, albumHistory,
+            albumSpotifyUrl, songHashtags, albumHashtags, albumSpotifyGoal
+          );
+          await sendComebackPost(post, `📊 SPOTIFY DAILY — ${comebackAlbum} D${dayNumber} — Pending Approval`);
+          console.log(`Sent daily album post: D${dayNumber}`);
+        }
+      }
+    }
+
+    // ── Weekly posts ────────────────────────────────────────────────────
+    if (isWeekly) {
+      for (const track of comebackTracks) {
+        const trackRow      = track.row;
+        const trackName     = track.name;
+        const memberConfig  = getMemberConfig(trackRow);
+        const songHashtags  = (trackRow[18] || '').trim();
+        const albumHashtags = (trackRow[19] || '').trim();
+        const trackSpotifyUri  = trackRow[12];
+        const resolvedTrackUrl = trackSpotifyUri
+          ? 'https://open.spotify.com/track/' + trackSpotifyUri.replace('spotify:track:', '')
+          : (cfg['COMEBACK_SPOTIFY_URL'] || '');
+
+        const trackHistory = getDailyHistory(rawScrapeLog, trackName, ['Spotify', 'Spotify MSC']);
         const weeklyTotals = computeWeeklyTotals(trackHistory, weekNumber);
 
         if (weeklyTotals.length > 0) {
           const closingTags = buildClosingTags(memberConfig);
           const post = buildWeeklyPost(
-            memberConfig, comebackTrack, false, '', weeklyTotals,
+            memberConfig, trackName, false, '', weeklyTotals,
             resolvedTrackUrl,
             [songHashtags, albumHashtags].filter(Boolean).join('\n'),
-            closingTags, trackSpotifyGoal
+            closingTags, track.spotifyGoal
           );
-          await sendComebackPost(post, `📊 SPOTIFY WEEK ${weekNumber} — ${comebackTrack} — Pending Approval`);
-          console.log(`Sent weekly track post: W${weekNumber}`);
+          await sendComebackPost(post, `📊 SPOTIFY WEEK ${weekNumber} — ${trackName} — Pending Approval`);
+          console.log(`Sent weekly track post: ${trackName} W${weekNumber}`);
         }
+      }
 
-        if (isAlbum) {
-          const albumHistory = getDailyHistory(rawScrapeLog, comebackAlbum, ['Spotify', 'Spotify MSC Album']);
-          const albumWeekly  = computeWeeklyTotals(albumHistory, weekNumber);
+      if (isAlbum) {
+        const albumLead     = comebackTracks.find(t => t.isAlbumLead) || comebackTracks[0];
+        const memberConfig  = getMemberConfig(albumLead.row);
+        const songHashtags  = (albumLead.row[18] || '').trim();
+        const albumHashtags = (albumLead.row[19] || '').trim();
+        const albumHistory  = getDailyHistory(rawScrapeLog, comebackAlbum, ['Spotify', 'Spotify MSC Album']);
+        const albumWeekly   = computeWeeklyTotals(albumHistory, weekNumber);
 
-          if (albumWeekly.length > 0) {
-            const closingTags = buildClosingTags(memberConfig);
-            const post = buildWeeklyPost(
-              memberConfig, comebackAlbum, true, albumType, albumWeekly,
-              albumSpotifyUrl,
-              [songHashtags, albumHashtags].filter(Boolean).join('\n'),
-              closingTags, albumSpotifyGoal
-            );
-            await sendComebackPost(post, `📊 SPOTIFY WEEK ${weekNumber} — ${comebackAlbum} — Pending Approval`);
-            console.log(`Sent weekly album post: W${weekNumber}`);
-          }
+        if (albumWeekly.length > 0) {
+          const closingTags = buildClosingTags(memberConfig);
+          const post = buildWeeklyPost(
+            memberConfig, comebackAlbum, true, albumType, albumWeekly,
+            albumSpotifyUrl,
+            [songHashtags, albumHashtags].filter(Boolean).join('\n'),
+            closingTags, albumSpotifyGoal
+          );
+          await sendComebackPost(post, `📊 SPOTIFY WEEK ${weekNumber} — ${comebackAlbum} — Pending Approval`);
+          console.log(`Sent weekly album post: W${weekNumber}`);
         }
       }
     }
