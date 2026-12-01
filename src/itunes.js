@@ -4,7 +4,8 @@ const {
   getSheetsClient,
   getSheetData,
   getRegistryData,
-  findRegistryRowByName,
+  getComebackTracks,
+  findComebackTrack,
   appendSheetRow,
   batchAppendRows,
   getMemberConfig,
@@ -245,7 +246,7 @@ function buildItunesNotification({
   else                   header = `iTunes Song Chart - ${country}`;
 
   const lines = [header, ''];
-  lines.push(`#${position} ${isWorldwide ? `${config.handle} - ${trackName} ${movement}` : `${config.handle} - ${trackName} ${movement}`}`);
+  lines.push(`#${position} ${config.handle} - ${trackName} ${movement}`);
 
   if (position === 1 && countOne > 0) {
     lines.push('');
@@ -260,12 +261,12 @@ function buildItunesNotification({
     position === 1 &&
     comebackConfig &&
     comebackConfig.isAlbum &&
-    comebackConfig.trackName &&
+    comebackConfig.buyFirstTrackName &&
     comebackConfig.goal
   ) {
     const goalNum = parseInt((comebackConfig.goal || '').replace(/,/g, ''), 10);
     lines.push('');
-    lines.push(`✅ BUY ${comebackConfig.trackName} FIRST`);
+    lines.push(`✅ BUY ${comebackConfig.buyFirstTrackName} FIRST`);
     lines.push(`➡️ Then complete Album`);
     if (goalNum > 0) lines.push(`🏁 Goal: #1 in ${goalNum} countries`);
   }
@@ -414,7 +415,7 @@ async function getComebackConfig(sheets) {
 async function scrapeCountryCharts(
   sheets, registryData, peakMap,
   rawLogBuffer, peakUpdates, notifications,
-  isComeback, comebackConfig, closeToOneEntries
+  isComeback, comebackTracks, buyFirstTrackName, defaultGoal, closeToOneEntriesByTrack
 ) {
   const processedKeys = new Set();
 
@@ -493,10 +494,13 @@ async function scrapeCountryCharts(
 
       peakUpdates.push({ trackName, country, position, isReentry: reentryFlag });
 
-      if (isComeback && position <= 50 && position > 1) {
-        if (comebackConfig && trackName === comebackConfig.trackName) {
-          closeToOneEntries.push({ position, country });
+      const cbTrack = isComeback ? findComebackTrack(comebackTracks, kworbTitle) : null;
+
+      if (cbTrack && position <= 50 && position > 1) {
+        if (!closeToOneEntriesByTrack[cbTrack.name]) {
+          closeToOneEntriesByTrack[cbTrack.name] = [];
         }
+        closeToOneEntriesByTrack[cbTrack.name].push({ position, country });
       }
 
       const lastPosition = existing ? existing.lastPosition : null;
@@ -507,6 +511,7 @@ async function scrapeCountryCharts(
       const shouldNotify = (isNew || reentryFlag || isNewPeak) && !isEqual && !isWorse && !isAlreadyOne;
       if (!shouldNotify) continue;
 
+      const trackGoal = cbTrack ? (cbTrack.itunesGoal || defaultGoal) : '';
       const draft = buildItunesNotification({
         trackName, position, country, prevPosition,
         dayCount,
@@ -514,7 +519,9 @@ async function scrapeCountryCharts(
         memberConfig, appleUrl, songHashtags, albumHashtags,
         isNew, isReentryFlag: reentryFlag,
         countOne,
-        comebackConfig: null,
+        comebackConfig: cbTrack
+          ? { isAlbum: true, buyFirstTrackName: buyFirstTrackName || cbTrack.name, goal: trackGoal }
+          : null,
         isAlbumChart: false
       });
 
@@ -594,7 +601,6 @@ async function scrapeWorldwideSongChart(
       const reentryFlag  = existing ? isReentry(existing.lastSeen) : false;
       const recentRelease = isRecentRelease(releaseDate);
       const isNew        = !existing;
-      const isNewPeak    = existing && position < existing.peakPosition;
       const dayCount     = existing
         ? getDayCount(existing.entryDate, existing.reentryDate || '')
         : 1;
@@ -798,25 +804,32 @@ async function main() {
   const rawScrapeLog = await getSheetData(sheets, 'Raw Scrape Log');
   const peakMap      = buildPeakMap(peakData);
 
-  let comebackConfig = null;
+  let comebackTracks    = [];
+  let buyFirstTrackName = '';
+  let defaultGoal       = '';
+  let isComebackAlbum   = false;
+
   if (isComeback) {
-    const cfg = await getComebackConfig(sheets);
-    comebackConfig = {
-      trackName: (findRegistryRowByName(registryData, cfg['COMEBACK_TRACK']) || [cfg['COMEBACK_TRACK'] || ''])[0],
-      isAlbum:   cfg['COMEBACK_IS_ALBUM']?.toUpperCase() === 'YES',
-      goal:      cfg['COMEBACK_ITUNES_COUNTRY_GOAL'] || ''
-    };
+    const cfg       = await getComebackConfig(sheets);
+    comebackTracks  = getComebackTracks(registryData, cfg);
+    isComebackAlbum = cfg['COMEBACK_IS_ALBUM']?.toUpperCase() === 'YES';
+    defaultGoal     = cfg['COMEBACK_ITUNES_COUNTRY_GOAL'] || '';
+    if (isComebackAlbum && comebackTracks.length > 0) {
+      buyFirstTrackName = comebackTracks[0].name;
+    }
   }
 
-  const rawLogBuffer      = [];
-  const peakUpdates       = [];
-  const notifications     = [];
-  const closeToOneEntries = [];
+  const rawLogBuffer                = [];
+  const peakUpdates                 = [];
+  const notifications               = [];
+  const closeToOneEntriesByTrack    = {};
 
   await scrapeCountryCharts(
     sheets, registryData, peakMap,
     rawLogBuffer, peakUpdates, notifications,
-    isComeback, comebackConfig, closeToOneEntries
+    isComeback && isComebackAlbum,
+    comebackTracks, buyFirstTrackName, defaultGoal,
+    closeToOneEntriesByTrack
   );
 
   if (kstHour >= 4) {
@@ -835,62 +848,59 @@ async function main() {
     console.log(`KST hour ${kstHour} — skipping worldwide charts (updates after 4AM KST).`);
   }
 
-  // ── Close-to-#1 post ─────────────────────────────────────────────────────
-  if (isComeback && closeToOneEntries.length > 0 && comebackConfig?.trackName) {
-    const alreadyPosted = wasCloseToOnePostedThisHour(rawScrapeLog, comebackConfig.trackName);
+  // ── Close-to-#1 posts per comeback song ────────────────────────────────────
+  if (isComeback && comebackTracks.length > 0) {
+    for (const track of comebackTracks) {
+      const entries = closeToOneEntriesByTrack[track.name] || [];
+      if (entries.length === 0) continue;
 
-    if (!alreadyPosted) {
-      closeToOneEntries.sort((a, b) => a.position - b.position);
-
-      const comebackRow = (() => {
-        for (let i = 1; i < registryData.length; i++) {
-          if ((registryData[i][0] || '').trim() === comebackConfig.trackName) return registryData[i];
-        }
-        return null;
-      })();
-
-      if (comebackRow) {
-        const memberConfig  = getMemberConfig(comebackRow);
-        const appleUrl      = (comebackRow[13] || '').trim();   // col N(13)
-        const songHashtags  = (comebackRow[18] || '').trim();   // col S(18)
-        const albumHashtags = (comebackRow[19] || '').trim();   // col T(19)
-
-        const posts = buildCloseToOnePost(
-          comebackConfig.trackName,
-          closeToOneEntries,
-          appleUrl,
-          memberConfig,
-          songHashtags,
-          albumHashtags,
-          false
-        );
-
-        for (const post of posts) {
-          notifications.push({
-            draft: post,
-            trackName: comebackConfig.trackName,
-            country: 'Close-to-#1',
-            position: null,
-            title: '📊 CLOSE TO #1 — Pending Approval',
-            needsValidation: false
-          });
-        }
-
-        rawLogBuffer.push([
-          getPHTTimestamp(),
-          comebackConfig.trackName,
-          '',
-          'iTunes',
-          'Close-to-#1 Sentinel',
-          closeToOneEntries.length,
-          '',
-          'comeback-close-to-one'
-        ]);
-
-        console.log(`Close-to-#1 post queued: ${closeToOneEntries.length} countries`);
+      const alreadyPosted = wasCloseToOnePostedThisHour(rawScrapeLog, track.name);
+      if (alreadyPosted) {
+        console.log(`Close-to-#1 already posted this hour for ${track.name}, skipping.`);
+        continue;
       }
-    } else {
-      console.log('Close-to-#1 already posted this hour, skipping.');
+
+      entries.sort((a, b) => a.position - b.position);
+
+      const trackRow      = track.row;
+      const memberConfig  = getMemberConfig(trackRow);
+      const appleUrl      = (trackRow[13] || '').trim();   // col N(13)
+      const songHashtags  = (trackRow[18] || '').trim();   // col S(18)
+      const albumHashtags = (trackRow[19] || '').trim();   // col T(19)
+
+      const posts = buildCloseToOnePost(
+        track.name,
+        entries,
+        appleUrl,
+        memberConfig,
+        songHashtags,
+        albumHashtags,
+        false
+      );
+
+      for (const post of posts) {
+        notifications.push({
+          draft: post,
+          trackName: track.name,
+          country: 'Close-to-#1',
+          position: null,
+          title: '📊 CLOSE TO #1 — Pending Approval',
+          needsValidation: false
+        });
+      }
+
+      rawLogBuffer.push([
+        getPHTTimestamp(),
+        track.name,
+        '',
+        'iTunes',
+        'Close-to-#1 Sentinel',
+        entries.length,
+        '',
+        'comeback-close-to-one'
+      ]);
+
+      console.log(`Close-to-#1 post queued for ${track.name}: ${entries.length} countries`);
     }
   }
 
