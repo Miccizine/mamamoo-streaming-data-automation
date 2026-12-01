@@ -3,7 +3,7 @@
 const {
   getSheetsClient, getSheetData, appendSheetRow,
   updateSheetRow, getPHTTimestamp,
-  getComebackMode, getRegistryData, findRegistryRowByName
+  getComebackMode, getRegistryData, getComebackTracks
 } = require('./helpers');
 const fetch = require('node-fetch');
 
@@ -113,13 +113,18 @@ async function main() {
     return;
   }
 
-    let searchTerms = (cfg['MELON_SEARCH_TERMS'] || '')
+  let searchTerms = (cfg['MELON_SEARCH_TERMS'] || '')
     .split(',').map(t => t.trim()).filter(Boolean);
 
   if (await getComebackMode(sheets)) {
-    const row = findRegistryRowByName(await getRegistryData(sheets), cfg['COMEBACK_TRACK']);
-    const extra = [row?.[21], row?.[20], cfg['COMEBACK_TRACK'], cfg['COMEBACK_ALBUM']]
-      .map(v => (v || '').toString().trim()).filter(v => v.length >= 3);
+    const tracks = getComebackTracks(await getRegistryData(sheets), cfg);
+    const extraRaw = [cfg['COMEBACK_ALBUM']];
+    for (const t of tracks) {
+      extraRaw.push(t.row?.[21], t.row?.[20], t.name);
+    }
+    const extra = extraRaw
+      .map(v => (v || '').toString().trim())
+      .filter(v => v.length >= 3);
     searchTerms = [...new Set([...searchTerms, ...extra])];
     console.log(`Search terms (with comeback names): ${searchTerms.join(' | ')}`);
   }
