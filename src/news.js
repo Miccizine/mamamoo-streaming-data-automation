@@ -7,7 +7,7 @@ const {
   getPHTTimestamp,
   getComebackMode,
   getRegistryData,
-  findRegistryRowByName
+  getComebackTracks
 } = require('./helpers');
 
 const fetch = require('node-fetch');
@@ -237,17 +237,26 @@ async function main() {
   const sheets  = await getSheetsClient();
   const newsLog = await getSheetData(sheets, 'News Log');
 
-    const isComeback = await getComebackMode(sheets);
+  const isComeback = await getComebackMode(sheets);
   let comebackNames = [];
   if (isComeback) {
-    const cfgRows = await getSheetData(sheets, 'Config');
+    const [cfgRows, registryData] = await Promise.all([
+      getSheetData(sheets, 'Config'),
+      getRegistryData(sheets)
+    ]);
     const cfg = {};
     for (const r of cfgRows) cfg[r[0]] = (r[1] || '').toString().trim();
-    const row = findRegistryRowByName(await getRegistryData(sheets), cfg['COMEBACK_TRACK']);
-    comebackNames = [...new Set([row?.[21], row?.[20], cfg['COMEBACK_TRACK'], cfg['COMEBACK_ALBUM']]
-      .map(v => (v || '').toString().trim()).filter(v => v.length >= 3))];
+    const tracks = getComebackTracks(registryData, cfg);
+    const rawNames = [cfg['COMEBACK_ALBUM']];
+    for (const t of tracks) {
+      rawNames.push(t.row?.[21], t.row?.[20], t.name);
+    }
+    comebackNames = [...new Set(rawNames
+      .map(v => (v || '').toString().trim())
+      .filter(v => v.length >= 3))];
     console.log(`Comeback search names: ${comebackNames.join(' | ')}`);
   }
+
   const sources = [
     ...RSS_SOURCES.map(s => ({ ...s, keywords: [...s.keywords, ...comebackNames] })),
     ...comebackNames.map(googleNewsFeed)
